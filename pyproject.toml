@@ -1,0 +1,32 @@
+[project]
+name = "activi-projet"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "ipykernel>=7.4.0",
+    "langchain>=1.4.7",
+    "langchain-community>=0.4.2",
+    "langchain-ollama>=1.1.0",
+    "llama-index>=0.14.25",
+    "llama-index-embeddings-huggingface>=0.8.0",
+    "llama-index-llms-ollama>=0.11.0",
+    "llama-index-vector-stores-postgres>=0.9.0",
+    "matplotlib>=3.11.2",
+    "pillow>=13.0.0",
+    "psycopg2-binary>=2.9.13",
+    "pymupdf>=2.0",
+    "pypdf>=6.21.2",
+    "streamlit>=1.66.1",
+    "torch>=2.14.1",
+    "torchvision>=0.29.1",
+    "transformers>=5.20.2",
+]
+
+[project.scripts]
+activi-projet = "activi_projet:main"
+
+[build-system]
+requires = ["uv_build>=0.13.0,<0.14.0"]
+build-backend = "uv_build"

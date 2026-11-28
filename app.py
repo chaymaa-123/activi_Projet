@@ -1,137 +1,136 @@
+"""Interface Streamlit pour MaintiDoc : RAG Multimodal Agentique (LlamaIndex + PGVector + CLIP + Qwen/Ollama + LangChain)."""
+
 import os
 import streamlit as st
 import torch
-from PIL import Image
-from transformers import CLIPProcessor, CLIPModel
-from llama_index.llms.ollama import Ollama
-from llama_index.vector_stores.postgres import PGVectorStore
-from llama_index.core.vector_stores.types import VectorStoreQuery
+from llama_index.embeddings.huggingface import HuggingFaceEmbedding
+from transformers import CLIPModel, CLIPProcessor
 
-# ---------------------------------------------------------
-# Configuration de la page Streamlit
-# ---------------------------------------------------------
+from activi_projet.agent import run_agentic_rag
+from activi_projet.config import (
+    CLIP_MODEL_NAME,
+    DEFAULT_PDF,
+    IMAGES_DIR,
+    OLLAMA_MODEL_NAME,
+    TEXT_EMBED_MODEL,
+    UPLOAD_DIR,
+)
+from activi_projet.ingestion import get_pgvector_stores, index_pdf_document
+
 st.set_page_config(
-    page_title="MaintiDoc - Assistant Multimodal",
+    page_title="MaintiDoc - RAG Multimodal Agentique",
     page_icon="🛠️",
-    layout="wide"
+    layout="wide",
 )
 
-st.title("🛠️ MaintiDoc : Assistant Maintenance Multimodal")
-st.markdown("Recherche documentaire et visuelle propulsée par **CLIP** et **Qwen 2.5**.")
+st.title("🛠️ MaintiDoc : Assistant Technique Multimodal Agentique")
+st.markdown(
+    "Extraction **LlamaIndex** (texte, tableaux, images) · Embeddings **HuggingFace & CLIP** · "
+    "Stockage **PGVector** · Orchestration **LangChain** · LLM **Qwen 2.5 (Ollama)**"
+)
 
-# ---------------------------------------------------------
-# 1. Chargement des modèles et de la base (mis en cache)
-# ---------------------------------------------------------
+
 @st.cache_resource
-def init_system():
-    # A. Modèle CLIP
+def init_models_and_stores():
+    """Load embedding models (HuggingFace + CLIP) and PGVector stores once."""
     device = "cuda" if torch.cuda.is_available() else "cpu"
-    clip_model = CLIPModel.from_pretrained("openai/clip-vit-base-patch32").to(device)
-    clip_proc = CLIPProcessor.from_pretrained("openai/clip-vit-base-patch32")
+    embed_model = HuggingFaceEmbedding(model_name=TEXT_EMBED_MODEL)
+    clip_model = CLIPModel.from_pretrained(CLIP_MODEL_NAME).to(device)
+    clip_processor = CLIPProcessor.from_pretrained(CLIP_MODEL_NAME)
+    text_store, clip_store = get_pgvector_stores()
+    return device, embed_model, clip_model, clip_processor, text_store, clip_store
 
-    # B. Connexion PGVector (Table CLIP 512d)
-    vector_store = PGVectorStore.from_params(
-        database="rag_maintenance",
-        host="localhost",
-        port=5432,
-        user="postgres",
-        password="password",          # <-- Vérifiez votre mot de passe si besoin
-        table_name="maintidoc_clip_512",
-        embed_dim=512
-    )
 
-    # C. Modèle LLM Ollama
-    llm = Ollama(
-        model="qwen2.5:3b",
-        request_timeout=120.0,
-        temperature=0.1
-    )
+device, embed_model, clip_model, clip_processor, text_store, clip_store = init_models_and_stores()
 
-    return clip_model, clip_proc, device, vector_store, llm
-
-clip_model, clip_processor, device, vector_store, llm = init_system()
-
-# ---------------------------------------------------------
-# 2. Fonctions de recherche et RAG
-# ---------------------------------------------------------
-def encode_clip_text(text: str):
-    inputs = clip_processor(text=[text], return_tensors="pt", padding=True, truncation=True).to(device)
-    with torch.no_grad():
-        out = clip_model.get_text_features(**inputs)
-        feats = out.pooler_output if hasattr(out, "pooler_output") else out
-        if hasattr(feats, "last_hidden_state"):
-            feats = out[0]
-        feats = feats / feats.norm(dim=-1, keepdim=True)
-    return feats.squeeze().cpu().tolist()
-
-def run_rag(user_query: str):
-    # Vectorisation de la question avec CLIP
-    query_vector = encode_clip_text(user_query)
-    
-    # Recherche dans PGVector
-    query_obj = VectorStoreQuery(query_embedding=query_vector, similarity_top_k=3, mode="default")
-    results = vector_store.query(query_obj)
-    
-    context_chunks = []
-    sources = []
-    
-    for node, score in zip(results.nodes, results.similarities):
-        meta = node.metadata
-        page = meta.get("page", "Inconnue")
-        node_type = meta.get("type", "texte")
-        img_path = meta.get("image_path", None)
-        
-        if node_type == "image":
-            context_chunks.append(f"[Schéma technique page {page} : {meta.get('image_name', '')}]")
-        else:
-            context_chunks.append(f"[Page {page}] {node.get_text()}")
-            
-        sources.append({
-            "page": page,
-            "type": node_type,
-            "score": score,
-            "text": node.get_text(),
-            "image_path": img_path
-        })
-        
-    context_str = "\n\n".join(context_chunks)
-    
-    prompt = (
-        "Tu es un assistant documentaire pour techniciens de maintenance.\n"
-        "Réponds à la question en te basant EXCLUSIVEMENT sur le contexte technique fourni ci-dessous.\n"
-        "Règles strictes :\n"
-        "1. Sois clair, concis et technique.\n"
-        "2. Indique toujours la page source du document pour appuyer chaque élément de réponse.\n"
-        "3. Si l'information ne figure pas dans le contexte, dis simplement : 'Information non disponible dans le document'. N'invente rien.\n\n"
-        f"Contexte technique :\n---------------------\n{context_str}\n---------------------\n\n"
-        f"Question : {user_query}\n"
-        "Réponse sourcée :"
-    )
-    
-    response = llm.complete(prompt)
-    return response.text, sources
-
-# ---------------------------------------------------------
-# 3. Interface Chat Streamlit
-# ---------------------------------------------------------
 if "messages" not in st.session_state:
     st.session_state.messages = []
+if "doc_summary" not in st.session_state:
+    st.session_state.doc_summary = None
 
-# Historique
+# ---------------------------------------------------------
+# Barre latérale : Chargement et indexation du PDF
+# ---------------------------------------------------------
+with st.sidebar:
+    st.header("📄 Document PDF")
+    uploaded_file = st.file_uploader("Charger un PDF (maintenance, technique...)", type=["pdf"])
+    use_blip = st.checkbox("Générer des descriptions visuelles (BLIP)", value=True)
+
+    target_pdf_path = None
+    if uploaded_file is not None:
+        os.makedirs(UPLOAD_DIR, exist_ok=True)
+        target_pdf_path = os.path.join(UPLOAD_DIR, uploaded_file.name)
+        with open(target_pdf_path, "wb") as f:
+            f.write(uploaded_file.getbuffer())
+        st.info(f"Fichier prêt : `{uploaded_file.name}`")
+    elif os.path.exists(DEFAULT_PDF):
+        target_pdf_path = DEFAULT_PDF
+        st.caption(f"Document par défaut : `{DEFAULT_PDF}`")
+
+    if st.button("🚀 Extraire et Indexer dans PGVector", use_container_width=True, disabled=target_pdf_path is None):
+        with st.spinner("Extraction (texte, tableaux, images), description et indexation PGVector..."):
+            summary = index_pdf_document(
+                pdf_path=target_pdf_path,
+                images_dir=IMAGES_DIR,
+                embed_model=embed_model,
+                clip_model=clip_model,
+                clip_processor=clip_processor,
+                device=device,
+                reset_tables=True,
+                use_blip=use_blip,
+            )
+            st.session_state.doc_summary = summary
+            # Refresh PGVectorStore handles after table reset
+            st.cache_resource.clear()
+        st.success(
+            f"Indexation terminée : {summary['num_pages']} pages, "
+            f"{summary['num_text_chunks']} fragments, "
+            f"{summary['num_tables']} tableaux, "
+            f"{summary['num_images']} images."
+        )
+
+    if st.session_state.doc_summary:
+        s = st.session_state.doc_summary
+        st.divider()
+        st.subheader("📊 Document actif")
+        st.write(f"**Source :** `{s['source']}`")
+        st.write(f"- Pages : **{s['num_pages']}**")
+        st.write(f"- Fragments texte : **{s['num_text_chunks']}**")
+        st.write(f"- Tableaux : **{s['num_tables']}**")
+        st.write(f"- Images indexées : **{s['num_images']}**")
+        if s["images"]:
+            with st.expander("🖼️ Descriptions des images générées"):
+                for img in s["images"]:
+                    st.markdown(f"**Page {img['page']} — `{img['image_name']}`**")
+                    st.caption(img.get("description", ""))
+
+# ---------------------------------------------------------
+# Affichage de l'historique du chat
+# ---------------------------------------------------------
+def _render_sources_and_trace(sources, trace):
+    if trace:
+        with st.expander("🔧 Outils sélectionnés par l'Agent LangChain"):
+            for step in trace:
+                st.markdown(f"- **`{step['tool']}`** — args : `{step['args']}`")
+    if sources:
+        with st.expander("📄 Sources, Tableaux et Schémas retrouvés"):
+            for s in sources:
+                st.markdown(f"**Page {s['page']}** (`{s['type'].upper()}`) — Score : `{s['score']:.4f}`")
+                if s.get("image_path") and os.path.exists(s["image_path"]):
+                    st.image(s["image_path"], caption=f"Image page {s['page']}", width=350)
+                st.caption(s["text"][:400] + ("..." if len(s["text"]) > 400 else ""))
+
+
 for msg in st.session_state.messages:
     with st.chat_message(msg["role"]):
         st.markdown(msg["content"])
-        if "sources" in msg:
-            with st.expander("📄 Sources et Schémas trouvés"):
-                for s in msg["sources"]:
-                    st.write(f"**Page {s['page']}** ({s['type'].upper()}) - Similarité : {s['score']:.4f}")
-                    if s["type"] == "image" and s["image_path"] and os.path.exists(s["image_path"]):
-                        st.image(s["image_path"], caption=f"Schéma page {s['page']}", width=350)
-                    else:
-                        st.caption(s["text"][:250] + "...")
+        if msg["role"] == "assistant":
+            _render_sources_and_trace(msg.get("sources", []), msg.get("trace", []))
 
-# Saisie utilisateur
-query = st.chat_input("Posez une question technique (ex: Multi-head attention architecture)...")
+# ---------------------------------------------------------
+# Saisie utilisateur et exécution de l'Agent LangChain
+# ---------------------------------------------------------
+query = st.chat_input("Posez une question technique (texte, tableau ou schéma)...")
 
 if query:
     st.session_state.messages.append({"role": "user", "content": query})
@@ -139,16 +138,21 @@ if query:
         st.markdown(query)
 
     with st.chat_message("assistant"):
-        with st.spinner("Recherche multimodale avec CLIP et analyse par Qwen..."):
-            ans, sources = run_rag(query)
+        with st.spinner(f"Orchestration agentique (LangChain + {OLLAMA_MODEL_NAME})..."):
+            ans, sources, trace = run_agentic_rag(
+                user_question=query,
+                text_store=text_store,
+                clip_store=clip_store,
+                embed_model=embed_model,
+                clip_model=clip_model,
+                clip_processor=clip_processor,
+                device=device,
+                doc_summary=st.session_state.doc_summary,
+                chat_history=st.session_state.messages[:-1],
+            )
             st.markdown(ans)
-            
-            with st.expander("📄 Sources et Schémas trouvés"):
-                for s in sources:
-                    st.write(f"**Page {s['page']}** ({s['type'].upper()}) - Similarité : {s['score']:.4f}")
-                    if s["type"] == "image" and s["image_path"] and os.path.exists(s["image_path"]):
-                        st.image(s["image_path"], caption=f"Schéma page {s['page']}", width=350)
-                    else:
-                        st.caption(s["text"][:250] + "...")
+            _render_sources_and_trace(sources, trace)
 
-    st.session_state.messages.append({"role": "assistant", "content": ans, "sources": sources})
+    st.session_state.messages.append(
+        {"role": "assistant", "content": ans, "sources": sources, "trace": trace}
+    )

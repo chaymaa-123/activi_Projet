@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import sys
@@ -15,6 +16,7 @@ import psycopg2
 import torch
 from llama_index.core import Document, StorageContext, VectorStoreIndex
 from llama_index.core.node_parser import SentenceSplitter
+from llama_index.core.vector_stores.types import VectorStoreQuery
 from llama_index.vector_stores.postgres import PGVectorStore
 from PIL import Image
 
@@ -254,6 +256,76 @@ def reset_pgvector_tables() -> None:
     conn.close()
 
 
+def compute_file_sha256(file_path: str) -> str:
+    """Compute the SHA-256 hash of a file to identify and deduplicate indexed PDFs."""
+    sha256 = hashlib.sha256()
+    with open(file_path, "rb") as f:
+        for chunk in iter(lambda: f.read(8192), b""):
+            sha256.update(chunk)
+    return sha256.hexdigest()
+
+
+def is_document_indexed(doc_hash: str) -> bool:
+    """Check whether a PDF with the given SHA-256 hash is already stored in PGVector."""
+    conn = psycopg2.connect(
+        dbname=DB_NAME,
+        host=DB_HOST,
+        port=DB_PORT,
+        user=DB_USER,
+        password=DB_PASSWORD,
+    )
+    try:
+        with conn.cursor() as cur:
+            cur.execute(
+                "SELECT to_regclass(%s);",
+                (f"public.data_{TEXT_TABLE_NAME}",),
+            )
+            if cur.fetchone()[0] is None:
+                return False
+            cur.execute(
+                f"SELECT 1 FROM data_{TEXT_TABLE_NAME} WHERE metadata_->>'doc_hash' = %s LIMIT 1;",
+                (doc_hash,),
+            )
+            return cur.fetchone() is not None
+    finally:
+        conn.close()
+
+
+def search_clip_multimodal(
+    clip_store: PGVectorStore,
+    clip_model: Any,
+    clip_processor: Any,
+    device: str,
+    query_text: str | None = None,
+    query_image_path: str | None = None,
+    top_k: int = 3,
+) -> list[dict[str, Any]]:
+    """Cosine similarity search in PGVector accepting either a text query or an image query."""
+    if query_image_path and os.path.exists(query_image_path):
+        query_emb = encode_clip_image(query_image_path, clip_model, clip_processor, device)
+    elif query_text:
+        query_emb = encode_clip_text(query_text, clip_model, clip_processor, device)
+    else:
+        return []
+
+    q_obj = VectorStoreQuery(query_embedding=query_emb, similarity_top_k=top_k, mode="default")
+    result = clip_store.query(q_obj)
+    matches: list[dict[str, Any]] = []
+    for node, score in zip(result.nodes, result.similarities):
+        meta = node.metadata or {}
+        matches.append(
+            {
+                "page": meta.get("page", "?"),
+                "type": meta.get("type", "image"),
+                "score": float(score),
+                "image_name": meta.get("image_name", ""),
+                "image_path": meta.get("image_path"),
+                "description": meta.get("description") or node.get_text(),
+            }
+        )
+    return matches
+
+
 def index_pdf_document(
     pdf_path: str,
     images_dir: str,
@@ -263,8 +335,25 @@ def index_pdf_document(
     device: str,
     reset_tables: bool = True,
     use_blip: bool = True,
+    force_reindex: bool = False,
 ) -> dict[str, Any]:
-    """Full ingestion pipeline: extract text/tables/images, describe images, and index in PGVector."""
+    """Full ingestion pipeline: SHA-256 check, extract text/tables/images, describe images, and index in PGVector."""
+    doc_hash = compute_file_sha256(pdf_path)
+
+    if not force_reindex and is_document_indexed(doc_hash):
+        extracted = extract_pdf_content(pdf_path, images_dir)
+        return {
+            "source": extracted["source"],
+            "doc_hash": doc_hash,
+            "already_indexed": True,
+            "num_pages": extracted["num_pages"],
+            "num_text_chunks": 0,
+            "num_tables": len(extracted["tables"]),
+            "num_images": len(extracted["images"]),
+            "images": extracted["images"],
+            "tables": extracted["tables"],
+        }
+
     if reset_tables:
         reset_pgvector_tables()
 
@@ -283,7 +372,12 @@ def index_pdf_document(
     raw_text_docs = [
         Document(
             text=item["text"],
-            metadata={"page": item["page"], "source": item["source"], "type": "texte"},
+            metadata={
+                "page": item["page"],
+                "source": item["source"],
+                "type": "texte",
+                "doc_hash": doc_hash,
+            },
         )
         for item in extracted["texts"]
     ]
@@ -297,6 +391,7 @@ def index_pdf_document(
                 "source": tbl["source"],
                 "type": "tableau",
                 "table_index": tbl["table_index"],
+                "doc_hash": doc_hash,
             },
         )
         for tbl in extracted["tables"]
@@ -311,6 +406,7 @@ def index_pdf_document(
                 "type": "image_description",
                 "image_path": img["image_path"],
                 "image_name": img["image_name"],
+                "doc_hash": doc_hash,
             },
         )
         for img in images_with_desc
@@ -340,6 +436,7 @@ def index_pdf_document(
                     "image_path": img["image_path"],
                     "image_name": img["image_name"],
                     "description": img["description"],
+                    "doc_hash": doc_hash,
                 },
             )
         )
@@ -349,6 +446,8 @@ def index_pdf_document(
 
     return {
         "source": extracted["source"],
+        "doc_hash": doc_hash,
+        "already_indexed": False,
         "num_pages": extracted["num_pages"],
         "num_text_chunks": len(text_nodes),
         "num_tables": len(table_docs),

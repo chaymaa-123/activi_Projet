@@ -1,16 +1,33 @@
-"""LangChain agentic orchestration for multimodal RAG (text, tables, CLIP images)."""
+"""Orchestration agentique ReAct avec LangGraph (cerveau Qwen/Ollama + outils multimodaux texte/tableaux/images)."""
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
-from langchain_core.messages import HumanMessage, SystemMessage, ToolMessage
+import ormsgpack
+from langchain_core.messages import AIMessage, HumanMessage, SystemMessage, ToolMessage
 from langchain_core.tools import tool
 from langchain_ollama import ChatOllama
+
+# Compatibilité Python 3.15 si ormsgpack est un namespace vide sans binaire compilé
+for _opt in (
+    "OPT_NON_STR_KEYS",
+    "OPT_PASSTHROUGH_DATACLASS",
+    "OPT_PASSTHROUGH_DATETIME",
+    "OPT_PASSTHROUGH_ENUM",
+    "OPT_PASSTHROUGH_UUID",
+    "OPT_REPLACE_SURROGATES",
+):
+    if not hasattr(ormsgpack, _opt):
+        setattr(ormsgpack, _opt, 0)
+
+from langgraph.graph import END, START, MessagesState, StateGraph
+from langgraph.prebuilt import ToolNode, tools_condition
 from llama_index.core.vector_stores.types import VectorStoreQuery
 
 from activi_projet.config import OLLAMA_MODEL_NAME
-from activi_projet.ingestion import encode_clip_text
+from activi_projet.ingestion import search_clip_multimodal
 
 
 def run_agentic_rag(
@@ -23,11 +40,11 @@ def run_agentic_rag(
     device: str,
     doc_summary: dict[str, Any] | None = None,
     chat_history: list[dict[str, str]] | None = None,
+    query_image_path: str | None = None,
     llm_model: str = OLLAMA_MODEL_NAME,
 ) -> tuple[str, list[dict[str, Any]], list[dict[str, Any]]]:
-    """Run a LangChain tool-calling agent over text/tables, CLIP images, and document metadata."""
+    """Compile and execute a LangGraph ReAct agent over text/tables, CLIP text/image search, and document metadata."""
     collected_sources: list[dict[str, Any]] = []
-    tool_trace: list[dict[str, Any]] = []
 
     @tool
     def search_text_and_tables(query: str) -> str:
@@ -59,40 +76,71 @@ def run_agentic_rag(
 
     @tool
     def search_images_clip(query: str) -> str:
-        """Recherche des schémas, figures et diagrammes dans le PDF via embeddings multimodaux CLIP."""
-        query_emb = encode_clip_text(query, clip_model, clip_processor, device)
-        q_obj = VectorStoreQuery(query_embedding=query_emb, similarity_top_k=3, mode="default")
-        result = clip_store.query(q_obj)
-
-        if not result.nodes:
+        """Recherche des schémas, figures et diagrammes dans le PDF via une requête texte (embeddings CLIP)."""
+        matches = search_clip_multimodal(
+            clip_store=clip_store,
+            clip_model=clip_model,
+            clip_processor=clip_processor,
+            device=device,
+            query_text=query,
+            top_k=3,
+        )
+        if not matches:
             return "Aucun schéma ou image trouvé."
 
         chunks = []
-        for node, score in zip(result.nodes, result.similarities):
-            meta = node.metadata or {}
-            page = meta.get("page", "?")
-            img_name = meta.get("image_name", "")
-            img_path = meta.get("image_path")
-            desc = meta.get("description") or node.get_text()
+        for m in matches:
             collected_sources.append(
                 {
-                    "page": page,
+                    "page": m["page"],
                     "type": "image",
-                    "score": float(score),
-                    "text": desc,
-                    "image_path": img_path,
+                    "score": m["score"],
+                    "text": m["description"],
+                    "image_path": m["image_path"],
                 }
             )
-            chunks.append(f"[IMAGE {img_name} | Page {page} | Score CLIP {score:.3f}]\n{desc}")
+            chunks.append(f"[IMAGE {m['image_name']} | Page {m['page']} | Score CLIP {m['score']:.3f}]\n{m['description']}")
+        return "\n\n---\n\n".join(chunks)
+
+    @tool
+    def search_by_image(image_path: str) -> str:
+        """Recherche des schémas et figures similaires dans le PDF à partir d'une image fournie (similarité cosinus CLIP)."""
+        if not image_path or not os.path.exists(image_path):
+            return f"Image introuvable : {image_path}"
+
+        matches = search_clip_multimodal(
+            clip_store=clip_store,
+            clip_model=clip_model,
+            clip_processor=clip_processor,
+            device=device,
+            query_image_path=image_path,
+            top_k=3,
+        )
+        if not matches:
+            return "Aucune image similaire trouvée dans le document."
+
+        chunks = []
+        for m in matches:
+            collected_sources.append(
+                {
+                    "page": m["page"],
+                    "type": "image",
+                    "score": m["score"],
+                    "text": m["description"],
+                    "image_path": m["image_path"],
+                }
+            )
+            chunks.append(f"[IMAGE SIMILAIRE {m['image_name']} | Page {m['page']} | Score CLIP {m['score']:.3f}]\n{m['description']}")
         return "\n\n---\n\n".join(chunks)
 
     @tool
     def get_document_overview() -> str:
-        """Retourne un résumé de la structure du document indexé (nom, pages, tableaux, images)."""
+        """Retourne un résumé de la structure du document indexé (nom, hash SHA-256, pages, tableaux, images)."""
         if not doc_summary:
             return "Aucun résumé de document en mémoire. Utilisez search_text_and_tables ou search_images_clip."
         lines = [
             f"Document : {doc_summary.get('source', 'Inconnu')}",
+            f"SHA-256 : {doc_summary.get('doc_hash', 'N/A')[:16]}...",
             f"Nombre de pages : {doc_summary.get('num_pages', '?')}",
             f"Fragments de texte : {doc_summary.get('num_text_chunks', 0)}",
             f"Tableaux extraits : {doc_summary.get('num_tables', 0)}",
@@ -102,22 +150,35 @@ def run_agentic_rag(
             lines.append(f"- Page {img['page']} ({img['image_name']}): {img.get('description', '')[:160]}")
         return "\n".join(lines)
 
-    tools = [search_text_and_tables, search_images_clip, get_document_overview]
-    tools_map = {t.name: t for t in tools}
+    tools = [search_text_and_tables, search_images_clip, search_by_image, get_document_overview]
 
     llm = ChatOllama(model=llm_model, temperature=0.1)
     llm_with_tools = llm.bind_tools(tools)
 
+    # Construction du graphe LangGraph ReAct (Reasoning -> Action -> Observation)
+    def reasoner_node(state: MessagesState) -> dict[str, Any]:
+        response = llm_with_tools.invoke(state["messages"])
+        return {"messages": [response]}
+
+    builder = StateGraph(MessagesState)
+    builder.add_node("reasoner", reasoner_node)
+    builder.add_node("tools", ToolNode(tools))
+    builder.add_edge(START, "reasoner")
+    builder.add_conditional_edges("reasoner", tools_condition, {"tools": "tools", END: END})
+    builder.add_edge("tools", "reasoner")
+    react_graph = builder.compile()
+
     messages: list[Any] = [
         SystemMessage(
             content=(
-                "Tu es un assistant technique agentique pour l'analyse de documents PDF (maintenance, ingénierie, articles scientifiques).\n"
-                "Tu disposes de trois outils :\n"
+                "Tu es un assistant technique agentique (pattern ReAct) pour l'analyse de documents PDF.\n"
+                "Tu disposes de quatre outils :\n"
                 "- `search_text_and_tables` : pour chercher des explications, formules, procédures et tableaux.\n"
-                "- `search_images_clip` : pour trouver des schémas, figures et diagrammes.\n"
+                "- `search_images_clip` : pour trouver des schémas/figures à partir d'une description textuelle.\n"
+                "- `search_by_image` : pour trouver des schémas similaires lorsqu'un chemin d'image utilisateur est fourni.\n"
                 "- `get_document_overview` : pour connaître la structure globale du PDF.\n\n"
                 "Règles strictes :\n"
-                "1. Appelle toujours au moins un outil pertinent avant de répondre.\n"
+                "1. Appelle toujours au moins un outil pertinent avant de répondre (si une image utilisateur est jointe, appelle `search_by_image`).\n"
                 "2. Base ta réponse EXCLUSIVEMENT sur les résultats retournés par les outils.\n"
                 "3. Cite systématiquement le numéro de page pour chaque fait, tableau ou schéma.\n"
                 "4. Si l'information est absente des extraits retournés, dis : 'Information non disponible dans le document'."
@@ -130,26 +191,42 @@ def run_agentic_rag(
             if msg["role"] == "user":
                 messages.append(HumanMessage(content=msg["content"]))
 
-    messages.append(HumanMessage(content=user_question))
-
-    # Multi-step agentic loop (up to 4 iterations)
-    final_content = ""
-    for _ in range(4):
-        ai_msg = llm_with_tools.invoke(messages)
-        messages.append(ai_msg)
-
-        if not getattr(ai_msg, "tool_calls", None):
-            final_content = ai_msg.content
-            break
-
-        for tc in ai_msg.tool_calls:
-            name = tc["name"]
-            args = tc.get("args", {})
-            tool_fn = tools_map.get(name)
-            output = tool_fn.invoke(args) if tool_fn else f"Outil inconnu : {name}"
-            tool_trace.append({"tool": name, "args": args, "output_preview": str(output)[:300]})
-            messages.append(ToolMessage(content=str(output), tool_call_id=tc["id"]))
+    if query_image_path and os.path.exists(query_image_path):
+        user_content = (
+            f"{user_question}\n\n"
+            f"[Image jointe par l'utilisateur : {query_image_path}. "
+            "Utilise l'outil `search_by_image` avec ce chemin pour trouver les schémas correspondants.]"
+        )
     else:
-        final_content = messages[-1].content if hasattr(messages[-1], "content") else str(messages[-1])
+        user_content = user_question
+
+    messages.append(HumanMessage(content=user_content))
+
+    final_state = react_graph.invoke({"messages": messages}, config={"recursion_limit": 10})
+    result_messages = final_state["messages"]
+
+    # Extract tool trace and final answer from LangGraph execution history
+    tool_trace: list[dict[str, Any]] = []
+    tool_outputs_by_id: dict[str, str] = {}
+    for m in result_messages:
+        if isinstance(m, ToolMessage):
+            tool_outputs_by_id[m.tool_call_id] = str(m.content)
+
+    for m in result_messages:
+        if isinstance(m, AIMessage) and getattr(m, "tool_calls", None):
+            for tc in m.tool_calls:
+                tool_trace.append(
+                    {
+                        "tool": tc["name"],
+                        "args": tc.get("args", {}),
+                        "output_preview": tool_outputs_by_id.get(tc["id"], "")[:300],
+                    }
+                )
+
+    final_content = ""
+    for m in reversed(result_messages):
+        if isinstance(m, AIMessage) and m.content:
+            final_content = str(m.content)
+            break
 
     return final_content, collected_sources, tool_trace

@@ -55,7 +55,6 @@ with st.sidebar:
     st.header("📄 Document PDF")
     uploaded_file = st.file_uploader("Charger un PDF (maintenance, technique...)", type=["pdf"])
     use_blip = st.checkbox("Générer des descriptions visuelles (BLIP)", value=True)
-    force_reindex = st.checkbox("Forcer la réindexation (ignorer SHA-256)", value=False)
 
     target_pdf_path = None
     if uploaded_file is not None:
@@ -79,32 +78,22 @@ with st.sidebar:
                 device=device,
                 reset_tables=True,
                 use_blip=use_blip,
-                force_reindex=force_reindex,
             )
             st.session_state.doc_summary = summary
-            if not summary.get("already_indexed"):
-                # Refresh PGVectorStore handles after table reset
-                st.cache_resource.clear()
-        if summary.get("already_indexed"):
-            st.info(
-                f"Document déjà indexé (SHA-256 `{summary['doc_hash'][:12]}...`). "
-                "Réindexation ignorée (cochez « Forcer la réindexation » pour recalculer)."
-            )
-        else:
-            st.success(
-                f"Indexation terminée : {summary['num_pages']} pages, "
-                f"{summary['num_text_chunks']} fragments, "
-                f"{summary['num_tables']} tableaux, "
-                f"{summary['num_images']} images."
-            )
+            # Refresh PGVectorStore handles after table reset
+            st.cache_resource.clear()
+        st.success(
+            f"Indexation terminée : {summary['num_pages']} pages, "
+            f"{summary['num_text_chunks']} fragments, "
+            f"{summary['num_tables']} tableaux, "
+            f"{summary['num_images']} images."
+        )
 
     if st.session_state.doc_summary:
         s = st.session_state.doc_summary
         st.divider()
         st.subheader("📊 Document actif")
         st.write(f"**Source :** `{s['source']}`")
-        if s.get("doc_hash"):
-            st.caption(f"SHA-256 : `{s['doc_hash'][:16]}...`")
         st.write(f"- Pages : **{s['num_pages']}**")
         st.write(f"- Fragments texte : **{s['num_text_chunks']}**")
         st.write(f"- Tableaux : **{s['num_tables']}**")
@@ -139,31 +128,17 @@ for msg in st.session_state.messages:
             _render_sources_and_trace(msg.get("sources", []), msg.get("trace", []))
 
 # ---------------------------------------------------------
-# Saisie utilisateur (texte + image optionnelle) et exécution LangGraph ReAct
+# Saisie utilisateur et exécution de l'Agent LangChain
 # ---------------------------------------------------------
-query_image_file = st.file_uploader(
-    "🖼️ Joindre une image à votre question (optionnel, recherche multimodale CLIP)",
-    type=["png", "jpg", "jpeg"],
-)
-query_image_path = None
-if query_image_file is not None:
-    os.makedirs(UPLOAD_DIR, exist_ok=True)
-    query_image_path = os.path.join(UPLOAD_DIR, f"query_{query_image_file.name}")
-    with open(query_image_path, "wb") as f:
-        f.write(query_image_file.getbuffer())
-    st.image(query_image_path, caption="Image jointe à la requête", width=220)
-
 query = st.chat_input("Posez une question technique (texte, tableau ou schéma)...")
 
 if query:
     st.session_state.messages.append({"role": "user", "content": query})
     with st.chat_message("user"):
         st.markdown(query)
-        if query_image_path:
-            st.image(query_image_path, width=200)
 
     with st.chat_message("assistant"):
-        with st.spinner(f"Orchestration agentique LangGraph ReAct ({OLLAMA_MODEL_NAME})..."):
+        with st.spinner(f"Orchestration agentique (LangChain + {OLLAMA_MODEL_NAME})..."):
             ans, sources, trace = run_agentic_rag(
                 user_question=query,
                 text_store=text_store,
@@ -174,7 +149,6 @@ if query:
                 device=device,
                 doc_summary=st.session_state.doc_summary,
                 chat_history=st.session_state.messages[:-1],
-                query_image_path=query_image_path,
             )
             st.markdown(ans)
             _render_sources_and_trace(sources, trace)

@@ -1,10 +1,7 @@
-"""Partie A : Agent LangChain complet (mémoire, tools, outils prédéfinis, middlewares et chatbot RAG agentique)."""
+"""Partie A : Agent LangChain MaintiDoc (mémoire, middlewares de sécurité/HITL et outils maintenance)."""
 
 from __future__ import annotations
 
-import io
-import os
-from contextlib import redirect_stdout
 from typing import Any
 
 import ormsgpack
@@ -40,43 +37,8 @@ from langgraph.checkpoint.memory import InMemorySaver
 from activi_projet.config import OLLAMA_MODEL_NAME
 
 # ---------------------------------------------------------------------------
-# 1. Tools personnalisés & Tools prédéfinis (DuckDuckGo, Tavily, PythonREPL)
+# 1. Outil sensible de maintenance (soumis à validation humaine HITL)
 # ---------------------------------------------------------------------------
-@tool
-def python_repl_tool(code: str) -> str:
-    """Exécute un calcul ou script Python simple et retourne la sortie standard."""
-    buf = io.StringIO()
-    local_ns: dict[str, Any] = {}
-    with redirect_stdout(buf):
-        exec(code, {"__builtins__": {"print": print, "sum": sum, "len": len, "range": range, "round": round, "min": min, "max": max}}, local_ns)
-    out = buf.getvalue().strip()
-    return out if out else f"Exécuté. Variables : {list(local_ns.keys())}"
-
-
-@tool
-def duckduckgo_search_tool(query: str) -> str:
-    """Recherche web via DuckDuckGo (langchain_community) si le paquet duckduckgo-search/ddgs est installé."""
-    try:
-        from langchain_community.tools import DuckDuckGoSearchRun
-
-        return DuckDuckGoSearchRun().invoke(query)
-    except Exception as exc:
-        return f"DuckDuckGo indisponible ({exc})."
-
-
-@tool
-def tavily_search_tool(query: str) -> str:
-    """Recherche web via Tavily si TAVILY_API_KEY est configurée."""
-    if not os.getenv("TAVILY_API_KEY"):
-        return "Tavily non configuré : définissez la variable d'environnement TAVILY_API_KEY."
-    try:
-        from langchain_community.tools.tavily_search import TavilySearchResults
-
-        return str(TavilySearchResults(max_results=3).invoke(query))
-    except Exception as exc:
-        return f"Tavily indisponible ({exc})."
-
-
 @tool
 def create_maintenance_ticket(equipment_id: str, issue: str) -> str:
     """Action sensible : crée un ticket de maintenance (soumise à validation humaine HITL)."""
@@ -144,11 +106,8 @@ def build_langchain_agent(
     enable_hitl: bool = True,
     model_name: str = OLLAMA_MODEL_NAME,
 ):
-    """Construit un agent LangChain complet avec mémoire (InMemorySaver), outils et middlewares."""
+    """Construit l'agent LangChain MaintiDoc avec mémoire (InMemorySaver), outils et middlewares."""
     tools = [
-        python_repl_tool,
-        duckduckgo_search_tool,
-        tavily_search_tool,
         create_maintenance_ticket,
     ]
     if extra_tools:

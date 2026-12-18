@@ -1,4 +1,4 @@
-"""Interface Streamlit pour MaintiDoc : RAG Multimodal Agentique (LlamaIndex + PGVector + CLIP + Qwen/Ollama + LangChain)."""
+"""Interface Streamlit MaintiDoc : RAG Multimodal Agentique + Orchestrateur LangGraph + MCP + Validation Humaine."""
 
 import os
 import streamlit as st
@@ -6,7 +6,6 @@ import torch
 from llama_index.embeddings.huggingface import HuggingFaceEmbedding
 from transformers import CLIPModel, CLIPProcessor
 
-from activi_projet.agent import run_agentic_rag
 from activi_projet.config import (
     CLIP_MODEL_NAME,
     DEFAULT_PDF,
@@ -16,17 +15,18 @@ from activi_projet.config import (
     UPLOAD_DIR,
 )
 from activi_projet.ingestion import get_pgvector_stores, index_pdf_document
+from activi_projet.orchestrator import approve_and_create_ticket, build_maintidoc_orchestrator
 
 st.set_page_config(
-    page_title="MaintiDoc - RAG Multimodal Agentique",
+    page_title="MaintiDoc - Assistant Maintenance Multimodal",
     page_icon="🛠️",
     layout="wide",
 )
 
-st.title("🛠️ MaintiDoc : Assistant Technique Multimodal Agentique")
+st.title("🛠️ MaintiDoc : Assistant Technique Multimodal & Agentique")
 st.markdown(
-    "Extraction **LlamaIndex** (texte, tableaux, images) · Embeddings **HuggingFace & CLIP** · "
-    "Stockage **PGVector** · Orchestration **LangChain** · LLM **Qwen 2.5 (Ollama)**"
+    "Extraction **LlamaIndex** (texte, tableaux, images) · **CLIP & BLIP** · "
+    "**PGVector** · Orchestrateur **LangGraph** · **MCP** (validation humaine) · **Qwen 2.5 (Ollama)**"
 )
 
 
@@ -47,14 +47,17 @@ if "messages" not in st.session_state:
     st.session_state.messages = []
 if "doc_summary" not in st.session_state:
     st.session_state.doc_summary = None
+if "pending_ticket" not in st.session_state:
+    st.session_state.pending_ticket = None
 
 # ---------------------------------------------------------
-# Barre latérale : Chargement et indexation du PDF
+# Barre latérale : PDF + Contexte Maintenance MCP
 # ---------------------------------------------------------
 with st.sidebar:
     st.header("📄 Document PDF")
     uploaded_file = st.file_uploader("Charger un PDF (maintenance, technique...)", type=["pdf"])
     use_blip = st.checkbox("Générer des descriptions visuelles (BLIP)", value=True)
+    force_reindex = st.checkbox("Forcer la réindexation (ignorer SHA-256)", value=False)
 
     target_pdf_path = None
     if uploaded_file is not None:
@@ -78,22 +81,31 @@ with st.sidebar:
                 device=device,
                 reset_tables=True,
                 use_blip=use_blip,
+                force_reindex=force_reindex,
             )
             st.session_state.doc_summary = summary
-            # Refresh PGVectorStore handles after table reset
-            st.cache_resource.clear()
-        st.success(
-            f"Indexation terminée : {summary['num_pages']} pages, "
-            f"{summary['num_text_chunks']} fragments, "
-            f"{summary['num_tables']} tableaux, "
-            f"{summary['num_images']} images."
-        )
+            if not summary.get("already_indexed"):
+                st.cache_resource.clear()
+        if summary.get("already_indexed"):
+            st.info(
+                f"Document déjà indexé (SHA-256 `{summary['doc_hash'][:12]}...`). "
+                "Réindexation ignorée (cochez « Forcer la réindexation » pour recalculer)."
+            )
+        else:
+            st.success(
+                f"Indexation terminée : {summary['num_pages']} pages, "
+                f"{summary['num_text_chunks']} fragments, "
+                f"{summary['num_tables']} tableaux, "
+                f"{summary['num_images']} images."
+            )
 
     if st.session_state.doc_summary:
         s = st.session_state.doc_summary
         st.divider()
         st.subheader("📊 Document actif")
         st.write(f"**Source :** `{s['source']}`")
+        if s.get("doc_hash"):
+            st.caption(f"SHA-256 : `{s['doc_hash'][:16]}...`")
         st.write(f"- Pages : **{s['num_pages']}**")
         st.write(f"- Fragments texte : **{s['num_text_chunks']}**")
         st.write(f"- Tableaux : **{s['num_tables']}**")
@@ -104,14 +116,19 @@ with st.sidebar:
                     st.markdown(f"**Page {img['page']} — `{img['image_name']}`**")
                     st.caption(img.get("description", ""))
 
-# ---------------------------------------------------------
-# Affichage de l'historique du chat
-# ---------------------------------------------------------
-def _render_sources_and_trace(sources, trace):
-    if trace:
-        with st.expander("🔧 Outils sélectionnés par l'Agent LangChain"):
-            for step in trace:
-                st.markdown(f"- **`{step['tool']}`** — args : `{step['args']}`")
+    st.divider()
+    st.header("🔧 Contexte Maintenance (MCP)")
+    selected_user = st.selectbox("Technicien connecté", ["tech_demo", "supervisor_demo"])
+    eq_choice = st.selectbox(
+        "Équipement ciblé (optionnel)",
+        ["(Aucun)", "panneau_cmd_01", "pompe_a", "compresseur_b"],
+    )
+    selected_equipment = None if eq_choice == "(Aucun)" else eq_choice
+
+
+def _render_sources(sources, route=None):
+    if route:
+        st.caption(f"🔀 Route LangGraph sélectionnée : `{route}`")
     if sources:
         with st.expander("📄 Sources, Tableaux et Schémas retrouvés"):
             for s in sources:
@@ -121,26 +138,60 @@ def _render_sources_and_trace(sources, trace):
                 st.caption(s["text"][:400] + ("..." if len(s["text"]) > 400 else ""))
 
 
+# ---------------------------------------------------------
+# Historique du chat
+# ---------------------------------------------------------
 for msg in st.session_state.messages:
     with st.chat_message(msg["role"]):
         st.markdown(msg["content"])
         if msg["role"] == "assistant":
-            _render_sources_and_trace(msg.get("sources", []), msg.get("trace", []))
+            _render_sources(msg.get("sources", []), msg.get("route"))
 
 # ---------------------------------------------------------
-# Saisie utilisateur et exécution de l'Agent LangChain
+# Validation humaine d'un brouillon de ticket MCP
 # ---------------------------------------------------------
-query = st.chat_input("Posez une question technique (texte, tableau ou schéma)...")
+if st.session_state.pending_ticket:
+    ticket = st.session_state.pending_ticket
+    st.warning("⚠️ Validation humaine requise avant création du ticket dans le système MCP")
+    st.json(ticket)
+    col1, col2 = st.columns(2)
+    with col1:
+        if st.button("✅ Approuver et créer le ticket via MCP", use_container_width=True):
+            created = approve_and_create_ticket(selected_user, ticket)
+            st.session_state.pending_ticket = None
+            st.success(f"Ticket #{created['id']} créé avec succès (statut : {created['status']}).")
+    with col2:
+        if st.button("❌ Rejeter le brouillon", use_container_width=True):
+            st.session_state.pending_ticket = None
+            st.info("Création du ticket annulée.")
+
+# ---------------------------------------------------------
+# Saisie utilisateur (texte + image optionnelle) -> Orchestrateur LangGraph
+# ---------------------------------------------------------
+query_image_file = st.file_uploader(
+    "🖼️ Joindre une image à votre question (optionnel, recherche multimodale CLIP)",
+    type=["png", "jpg", "jpeg"],
+)
+query_image_path = None
+if query_image_file is not None:
+    os.makedirs(UPLOAD_DIR, exist_ok=True)
+    query_image_path = os.path.join(UPLOAD_DIR, f"query_{query_image_file.name}")
+    with open(query_image_path, "wb") as f:
+        f.write(query_image_file.getbuffer())
+    st.image(query_image_path, caption="Image jointe à la requête", width=220)
+
+query = st.chat_input("Posez une question technique ou demandez l'historique / un ticket MCP...")
 
 if query:
     st.session_state.messages.append({"role": "user", "content": query})
     with st.chat_message("user"):
         st.markdown(query)
+        if query_image_path:
+            st.image(query_image_path, width=200)
 
     with st.chat_message("assistant"):
-        with st.spinner(f"Orchestration agentique (LangChain + {OLLAMA_MODEL_NAME})..."):
-            ans, sources, trace = run_agentic_rag(
-                user_question=query,
+        with st.spinner(f"Orchestration LangGraph + MCP ({OLLAMA_MODEL_NAME})..."):
+            orchestrator = build_maintidoc_orchestrator(
                 text_store=text_store,
                 clip_store=clip_store,
                 embed_model=embed_model,
@@ -148,11 +199,33 @@ if query:
                 clip_processor=clip_processor,
                 device=device,
                 doc_summary=st.session_state.doc_summary,
-                chat_history=st.session_state.messages[:-1],
             )
+            result = orchestrator.invoke(
+                {
+                    "question": query,
+                    "user_id": selected_user,
+                    "equipment_id": selected_equipment,
+                    "image_path": query_image_path,
+                    "route": "documentation",
+                    "doc_answer": "",
+                    "doc_sources": [],
+                    "mcp_history": [],
+                    "mcp_open_tickets": [],
+                    "proposed_ticket": None,
+                    "final_answer": "",
+                }
+            )
+            ans = result.get("final_answer", "")
+            sources = result.get("doc_sources", [])
+            route = result.get("route")
+            if result.get("proposed_ticket"):
+                st.session_state.pending_ticket = result["proposed_ticket"]
+
             st.markdown(ans)
-            _render_sources_and_trace(sources, trace)
+            _render_sources(sources, route)
 
     st.session_state.messages.append(
-        {"role": "assistant", "content": ans, "sources": sources, "trace": trace}
+        {"role": "assistant", "content": ans, "sources": sources, "route": route}
     )
+    if result.get("proposed_ticket"):
+        st.rerun()
